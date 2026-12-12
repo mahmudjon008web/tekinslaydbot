@@ -93,6 +93,20 @@ async def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            DELETE FROM user_limits
+            WHERE last_used < NOW() - INTERVAL '24 hours';
+            """
+        )
+
+
+async def cleanup_expired_limits() -> None:
+    """Muddati o'tgan (24 soatdan oshgan) limit yozuvlarini o'chirib, bazani toza saqlaydi."""
+    async with _acquire_conn() as conn:
+        await conn.execute(
+            """
+            DELETE FROM user_limits
+            WHERE last_used < NOW() - INTERVAL '24 hours'
             """
         )
 
@@ -154,6 +168,18 @@ async def get_remaining_cooldown(user_id: int, service_type: str) -> float | Non
     if elapsed < cooldown:
         remaining = (cooldown - elapsed).total_seconds() / 3600
         return max(0.1, remaining)
+
+    # Muddati tugagan limit yozuvini darhol o'chiramiz — baza to'lib ketmasin
+    async with _acquire_conn() as conn:
+        await conn.execute(
+            """
+            DELETE FROM user_limits
+            WHERE user_id = $1
+              AND service_type = $2
+            """,
+            user_id,
+            service_type,
+        )
 
     return None
 

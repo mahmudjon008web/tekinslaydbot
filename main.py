@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import os
 import random
 import re
+import shutil
 import tempfile
 import time
 import uuid
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -87,12 +90,22 @@ SERVICE_NAMES = {
 }
 
 BUTTON_TO_SERVICE = {
-    "🆕 Taqdimot (Slayd) Yaratish": "slayd",
-    "📁 Mustaqil Ish Yaratish": "mustaqil_ish",
+    "📊 Taqdimot (Slayd) Yaratish": "slayd",
+    "📝 Mustaqil Ish Yaratish": "mustaqil_ish",
     "📚 Referat Yaratish": "referat",
-    "🎓 Tezis yaratish": "tezis",
-    "✅ Maqola yaratish": "maqola",
+    "🎓 Tezis Yaratish": "tezis",
+    "📰 Maqola Yaratish": "maqola",
 }
+
+ZIP_CREATE_BTN = "🗜 Fayllarni ZIP Qilish"
+ZIP_OPEN_BTN = "📂 ZIP Faylni Ochish"
+ZIP_DONE_BTN = "✅ ZIP Yaratish"
+CANCEL_BTN = "❌ Bekor qilish"
+
+MAX_ZIP_FILES = 20
+MAX_UNZIP_FILES = 30
+MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_UNZIP_TOTAL_BYTES = 60 * 1024 * 1024    # 60 MB (zip-bomb himoyasi)
 
 router = Router()
 
@@ -124,31 +137,55 @@ class WorkState(StatesGroup):
     waiting_for_topic = State()
     waiting_for_ad = State()
     waiting_for_channel_add = State()
+    waiting_for_zip_files = State()
+    waiting_for_unzip_file = State()
 
 
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🆕 Taqdimot (Slayd) Yaratish")],
+            [KeyboardButton(text="📊 Taqdimot (Slayd) Yaratish")],
             [
-                KeyboardButton(text="📁 Mustaqil Ish Yaratish"),
+                KeyboardButton(text="📝 Mustaqil Ish Yaratish"),
                 KeyboardButton(text="📚 Referat Yaratish"),
             ],
             [
-                KeyboardButton(text="🎓 Tezis yaratish"),
-                KeyboardButton(text="✅ Maqola yaratish"),
+                KeyboardButton(text="🎓 Tezis Yaratish"),
+                KeyboardButton(text="📰 Maqola Yaratish"),
+            ],
+            [
+                KeyboardButton(text=ZIP_CREATE_BTN),
+                KeyboardButton(text=ZIP_OPEN_BTN),
             ],
         ],
         resize_keyboard=True,
-        input_field_placeholder="Xizmatni tanlang",
+        input_field_placeholder="Kerakli xizmatni tanlang...",
+    )
+
+
+def zip_action_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=ZIP_DONE_BTN), KeyboardButton(text=CANCEL_BTN)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Fayllarni yuboring...",
+    )
+
+
+def cancel_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=CANCEL_BTN)]],
+        resize_keyboard=True,
+        input_field_placeholder=".zip faylni yuboring...",
     )
 
 
 def subscription_keyboard(channels: list[tuple[str, str, str]]) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     for channel_ref, title, url in channels:
-        builder.add(InlineKeyboardButton(text=f"Obuna bo‘lish: {title}", url=url))
-    builder.add(InlineKeyboardButton(text="Obunani tekshirish", callback_data="check_subscription"))
+        builder.add(InlineKeyboardButton(text=f"📢 Obuna bo‘lish: {title}", url=url))
+    builder.add(InlineKeyboardButton(text="✅ Obunani tekshirish", callback_data="check_subscription"))
     builder.adjust(1)
     return builder.as_markup()
 
@@ -401,6 +438,12 @@ def _set_paragraph_bottom_border(paragraph, color_hex: str, size: int = 10) -> N
 
 def build_document(service: str, topic: str, data: dict) -> Path:
     document = Document()
+    normal_style = document.styles["Normal"]
+    normal_style.font.name = "Segoe UI"
+    normal_style.font.size = Pt(12)
+    normal_style.paragraph_format.line_spacing = 1.2
+    normal_style.paragraph_format.space_after = Pt(8)
+
     section = document.sections[0]
     section.top_margin = Inches(0.9)
     section.bottom_margin = Inches(0.9)
@@ -416,6 +459,7 @@ def build_document(service: str, topic: str, data: dict) -> Path:
     kicker = document.add_paragraph(SERVICE_NAMES.get(service, "Hujjat").upper())
     kicker.alignment = WD_ALIGN_PARAGRAPH.CENTER
     if kicker.runs:
+        kicker.runs[0].font.name = "Segoe UI"
         kicker.runs[0].font.size = Pt(12)
         kicker.runs[0].font.color.rgb = accent
         kicker.runs[0].bold = True
@@ -423,12 +467,14 @@ def build_document(service: str, topic: str, data: dict) -> Path:
     title = document.add_heading(title_text, level=0)
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     for run in title.runs:
+        run.font.name = "Georgia"
         run.font.color.rgb = accent
     _set_paragraph_bottom_border(title, accent_hex, size=16)
 
     subtitle = document.add_paragraph(f"Mavzu: {topic}")
     subtitle.alignment = WD_ALIGN_PARAGRAPH.CENTER
     if subtitle.runs:
+        subtitle.runs[0].font.name = "Segoe UI"
         subtitle.runs[0].italic = True
         subtitle.runs[0].font.size = Pt(13)
 
@@ -440,6 +486,7 @@ def build_document(service: str, topic: str, data: dict) -> Path:
         if heading_text:
             h = document.add_heading(heading_text, level=1)
             for r in h.runs:
+                r.font.name = "Georgia"
                 r.font.color.rgb = accent
             _set_paragraph_bottom_border(h, accent_hex, size=8)
 
@@ -450,13 +497,17 @@ def build_document(service: str, topic: str, data: dict) -> Path:
             p = document.add_paragraph(para_text)
             p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             if p.runs:
+                p.runs[0].font.name = "Segoe UI"
                 p.runs[0].font.size = Pt(12)
 
         for bullet_text in sec.get("bullets", []) or []:
             bullet_text = (bullet_text or "").strip()
             if not bullet_text:
                 continue
-            document.add_paragraph(bullet_text, style="List Bullet")
+            bp = document.add_paragraph(bullet_text, style="List Bullet")
+            for r in bp.runs:
+                r.font.name = "Segoe UI"
+                r.font.size = Pt(11.5)
 
     path = Path(tempfile.gettempdir()) / f"{safe_filename(topic)}_{service}_{uuid.uuid4().hex[:8]}.docx"
     document.save(path)
@@ -708,7 +759,7 @@ async def service_handler(message: Message, state: FSMContext, bot: Bot) -> None
     await state.set_state(WorkState.waiting_for_topic)
     await state.update_data(service=service)
 
-    await message.answer(f"{SERVICE_NAMES[service]} uchun mavzuni yuboring:")
+    await message.answer(f"✍️ {SERVICE_NAMES[service]} uchun mavzuni yuboring:")
 
 
 @router.message(WorkState.waiting_for_topic, F.text)
@@ -779,7 +830,297 @@ async def topic_handler(message: Message, state: FSMContext) -> None:
 
 @router.message(WorkState.waiting_for_topic)
 async def topic_invalid_handler(message: Message) -> None:
-    await message.answer("Iltimos, mavzuni oddiy matn ko'rinishida yuboring.")
+    await message.answer("✍️ Iltimos, mavzuni oddiy matn ko'rinishida yuboring.")
+
+
+# ---------------------------------------------------------------------------
+# ZIP arxivlash va ZIP faylni ochish funksiyalari
+# ---------------------------------------------------------------------------
+
+def _extract_telegram_file(message: Message) -> tuple[str, str, int] | None:
+    """Istalgan turdagi Telegram fayldan (file_id, file_name, file_size) oladi."""
+    if message.document:
+        doc = message.document
+        name = doc.file_name or f"hujjat_{doc.file_unique_id}"
+        return doc.file_id, name, doc.file_size or 0
+    if message.photo:
+        ph = message.photo[-1]
+        return ph.file_id, f"rasm_{ph.file_unique_id}.jpg", ph.file_size or 0
+    if message.video:
+        vid = message.video
+        name = vid.file_name or f"video_{vid.file_unique_id}.mp4"
+        return vid.file_id, name, vid.file_size or 0
+    if message.audio:
+        aud = message.audio
+        name = aud.file_name or f"audio_{aud.file_unique_id}.mp3"
+        return aud.file_id, name, aud.file_size or 0
+    if message.voice:
+        vc = message.voice
+        return vc.file_id, f"ovozli_{vc.file_unique_id}.ogg", vc.file_size or 0
+    if message.animation:
+        an = message.animation
+        name = an.file_name or f"gif_{an.file_unique_id}.mp4"
+        return an.file_id, name, an.file_size or 0
+    if message.video_note:
+        vn = message.video_note
+        return vn.file_id, f"videoxabar_{vn.file_unique_id}.mp4", vn.file_size or 0
+    if message.sticker:
+        st = message.sticker
+        ext = "tgs" if st.is_animated else ("webm" if st.is_video else "webp")
+        return st.file_id, f"stiker_{st.file_unique_id}.{ext}", st.file_size or 0
+    return None
+
+
+def _unique_archive_name(used: set[str], raw_name: str) -> str:
+    """Arxiv ichida bir xil nomli fayllar ustma-ust tushib qolmasligi uchun noyob nom beradi."""
+    clean = Path(raw_name).name or "fayl"
+    if clean not in used:
+        used.add(clean)
+        return clean
+    stem = Path(clean).stem
+    suffix = Path(clean).suffix
+    idx = 1
+    while True:
+        candidate = f"{stem}_{idx}{suffix}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        idx += 1
+
+
+def _create_zip_file(work_dir: Path, files: list[tuple[Path, str]]) -> Path:
+    zip_path = work_dir / f"arxiv_{uuid.uuid4().hex[:8]}.zip"
+    used_names: set[str] = set()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src_path, raw_name in files:
+            arcname = _unique_archive_name(used_names, raw_name)
+            zf.write(src_path, arcname=arcname)
+    return zip_path
+
+
+def _extract_zip_safely(zip_path: Path, extract_dir: Path) -> list[tuple[Path, str]]:
+    """Zip-slip va zip-bomb hujumlaridan himoyalangan holda arxivni ochadi."""
+    if not zipfile.is_zipfile(zip_path):
+        raise ValueError("Yuborilgan fayl yaroqli ZIP arxiv emas.")
+
+    extracted: list[tuple[Path, str]] = []
+    base_resolved = extract_dir.resolve()
+    total_size = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        if not infos:
+            raise ValueError("ZIP arxiv bo'sh — ichida fayllar topilmadi.")
+        if len(infos) > MAX_UNZIP_FILES:
+            raise ValueError(f"Arxivda juda ko'p fayl bor (maksimal {MAX_UNZIP_FILES} ta).")
+
+        for info in infos:
+            total_size += info.file_size
+            if total_size > MAX_UNZIP_TOTAL_BYTES:
+                raise ValueError("Arxiv ochilgandagi umumiy hajm 60 MB dan oshib ketdi.")
+
+            # Zip-slip himoyasi: yo'l extract_dir tashqarisiga chiqmasligi shart
+            target_path = (extract_dir / info.filename).resolve()
+            if not str(target_path).startswith(str(base_resolved) + os.sep) and target_path != base_resolved:
+                continue
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+            if target_path.is_file() and target_path.stat().st_size > 0:
+                extracted.append((target_path, Path(info.filename).name or target_path.name))
+
+    if not extracted:
+        raise ValueError("Arxiv ichidan yuborish uchun fayl topilmadi.")
+    return extracted
+
+
+@router.message(F.text == CANCEL_BTN)
+async def cancel_action_handler(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("❌ Amal bekor qilindi. Kerakli xizmatni tanlang:", reply_markup=main_keyboard())
+
+
+@router.message(F.text == ZIP_CREATE_BTN)
+async def zip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    if not await require_subscription(message, bot):
+        return
+    await state.clear()
+    await state.set_state(WorkState.waiting_for_zip_files)
+    await state.update_data(zip_files=[])
+    await message.answer(
+        f"🗜 <b>Fayllarni ZIP qilish</b>\n\n"
+        f"Istalgan turdagi fayllarni yuboring (hujjat, rasm, video, audio, ovozli xabar — ko'pi bilan {MAX_ZIP_FILES} ta).\n"
+        f"Barchasini yuborib bo'lgach, <b>«{ZIP_DONE_BTN}»</b> tugmasini bosing.",
+        parse_mode="HTML",
+        reply_markup=zip_action_keyboard(),
+    )
+
+
+@router.message(WorkState.waiting_for_zip_files, F.text == ZIP_DONE_BTN)
+async def zip_finish_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    data = await state.get_data()
+    items: list[dict] = data.get("zip_files") or []
+    if not items:
+        await message.answer("⚠️ Hali birorta ham fayl yubormadingiz. Avval fayl yuboring yoki bekor qiling.")
+        return
+
+    await state.clear()
+    status_msg = await message.answer("⏳ Fayllar yuklanib, ZIP arxiv tayyorlanmoqda...")
+    work_dir = Path(tempfile.mkdtemp(prefix="zip_create_"))
+
+    try:
+        downloaded: list[tuple[Path, str]] = []
+        for idx, item in enumerate(items):
+            local_path = work_dir / f"in_{idx}_{Path(item['name']).name}"
+            tg_file = await bot.get_file(item["file_id"])
+            if tg_file.file_path:
+                await bot.download_file(tg_file.file_path, destination=local_path)
+                downloaded.append((local_path, item["name"]))
+
+        if not downloaded:
+            raise RuntimeError("Fayllarni yuklab bo'lmadi.")
+
+        zip_path = await asyncio.to_thread(_create_zip_file, work_dir, downloaded)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        await message.answer_document(
+            FSInputFile(zip_path, filename="arxiv.zip"),
+            caption=f"🗜 Tayyor! {len(downloaded)} ta fayl ZIP arxivga joylandi.",
+            reply_markup=main_keyboard(),
+        )
+    except Exception as exc:
+        logger.exception("ZIP creation failed: %s", exc)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await message.answer(
+            "❌ ZIP arxiv yaratishda xatolik yuz berdi. Qaytadan urinib ko'ring.",
+            reply_markup=main_keyboard(),
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@router.message(WorkState.waiting_for_zip_files)
+async def zip_collect_file_handler(message: Message, state: FSMContext) -> None:
+    extracted = _extract_telegram_file(message)
+    if not extracted:
+        await message.answer(
+            f"📎 Iltimos, fayl yuboring (hujjat, rasm, video, audio...) yoki «{ZIP_DONE_BTN}» tugmasini bosing."
+        )
+        return
+
+    file_id, file_name, file_size = extracted
+    if file_size > MAX_TELEGRAM_FILE_BYTES:
+        await message.answer("⚠️ Fayl hajmi 20 MB dan katta — Telegram botlari 20 MB gacha fayllarni yuklay oladi.")
+        return
+
+    data = await state.get_data()
+    items: list[dict] = list(data.get("zip_files") or [])
+    if len(items) >= MAX_ZIP_FILES:
+        await message.answer(
+            f"⚠️ Bitta arxivga ko'pi bilan {MAX_ZIP_FILES} ta fayl qo'shish mumkin. Endi «{ZIP_DONE_BTN}» tugmasini bosing."
+        )
+        return
+
+    items.append({"file_id": file_id, "name": file_name})
+    await state.update_data(zip_files=items)
+    await message.answer(
+        f"📥 Qabul qilindi: <code>{html.escape(file_name)}</code> (Jami: {len(items)} ta)",
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text == ZIP_OPEN_BTN)
+async def unzip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    if not await require_subscription(message, bot):
+        return
+    await state.clear()
+    await state.set_state(WorkState.waiting_for_unzip_file)
+    await message.answer(
+        "📂 <b>ZIP faylni ochish</b>\n\n"
+        "Ochmoqchi bo'lgan <code>.zip</code> faylingizni yuboring (maksimal 20 MB):",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+
+
+@router.message(WorkState.waiting_for_unzip_file, F.document)
+async def unzip_process_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    doc = message.document
+    if not doc:
+        return
+
+    file_name = doc.file_name or ""
+    if not file_name.lower().endswith(".zip") and doc.mime_type != "application/zip":
+        await message.answer("⚠️ Iltimos, faqat <code>.zip</code> formatidagi arxiv fayl yuboring.", parse_mode="HTML")
+        return
+
+    if (doc.file_size or 0) > MAX_TELEGRAM_FILE_BYTES:
+        await message.answer("⚠️ Fayl hajmi 20 MB dan oshmasligi kerak.")
+        return
+
+    await state.clear()
+    status_msg = await message.answer("⏳ ZIP arxiv ochilmoqda. Iltimos, kuting...")
+    work_dir = Path(tempfile.mkdtemp(prefix="unzip_work_"))
+
+    try:
+        zip_path = work_dir / "input.zip"
+        extract_dir = work_dir / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+
+        tg_file = await bot.get_file(doc.file_id)
+        if not tg_file.file_path:
+            raise RuntimeError("Faylni Telegram serveridan olib bo'lmadi.")
+        await bot.download_file(tg_file.file_path, destination=zip_path)
+
+        extracted_files = await asyncio.to_thread(_extract_zip_safely, zip_path, extract_dir)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        for out_path, out_name in extracted_files:
+            await message.answer_document(FSInputFile(out_path, filename=out_name))
+            await asyncio.sleep(0.1)
+
+        await message.answer(
+            f"✅ Arxiv muvaffaqiyatli ochildi! Jami {len(extracted_files)} ta fayl yuborildi.",
+            reply_markup=main_keyboard(),
+        )
+    except ValueError as exc:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await message.answer(f"⚠️ {exc}", reply_markup=main_keyboard())
+    except Exception as exc:
+        logger.exception("Unzip failed: %s", exc)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await message.answer(
+            "❌ ZIP faylni ochishda xatolik yuz berdi. Arxiv buzilgan bo'lishi mumkin.",
+            reply_markup=main_keyboard(),
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+@router.message(WorkState.waiting_for_unzip_file)
+async def unzip_invalid_handler(message: Message) -> None:
+    await message.answer("📂 Iltimos, hujjat ko'rinishida .zip fayl yuboring.")
 
 
 @router.message(WorkState.waiting_for_ad)
