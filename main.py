@@ -8,9 +8,11 @@ import random
 import re
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatMemberStatus
@@ -40,17 +42,12 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 from dotenv import load_dotenv
 from google import genai
-from pptx import Presentation
-from pptx.dml.color import RGBColor as PptxRGBColor
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.enum.text import PP_ALIGN
-from pptx.util import Inches as PptxInches
-from pptx.util import Pt as PptxPt
 
 from database import (
     add_channel,
     add_user,
     check_and_update_limit,
+    close_db,
     get_all_users,
     get_channels,
     get_remaining_cooldown,
@@ -60,6 +57,13 @@ from database import (
     release_limit,
     remove_channel,
     set_subscription_mode,
+)
+from slides_builder import (
+    MAX_SLIDES,
+    MIN_SLIDES,
+    build_presentation,
+    clean_markdown,
+    ensure_min_slides,
 )
 
 load_dotenv()
@@ -197,46 +201,7 @@ def safe_filename(value: str) -> str:
     return cleaned[:48].strip("_") or "material"
 
 
-# ---------------------------------------------------------------------------
-# Markdown cleanup — Gemini ba'zan strukturaviy JSON o'rniga oddiy matn
-# qaytarganda (fallback holatida) ishlatiladi, chunki python-docx/pptx
-# markdown belgilarini tushunmaydi.
-# ---------------------------------------------------------------------------
-_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
-_UNDERSCORE_BOLD_RE = re.compile(r"__(.+?)__")
-_UNDERSCORE_ITALIC_RE = re.compile(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)")
-_INLINE_CODE_RE = re.compile(r"`(.+?)`")
 _HEADING_RE = re.compile(r"^#{1,6}\s*(.+)$")
-_BULLET_RE = re.compile(r"^[-*•]\s+(.+)$")
-
-
-def clean_markdown(raw: str) -> tuple[str, bool]:
-    """Strip common markdown syntax. Returns (clean_text, is_heading_like)."""
-    text = raw.strip()
-    is_heading = False
-
-    heading_match = _HEADING_RE.match(text)
-    if heading_match:
-        text = heading_match.group(1).strip()
-        is_heading = True
-
-    bullet_match = _BULLET_RE.match(text)
-    if bullet_match:
-        text = "• " + bullet_match.group(1).strip()
-
-    text = _BOLD_RE.sub(r"\1", text)
-    text = _UNDERSCORE_BOLD_RE.sub(r"\1", text)
-    text = _ITALIC_RE.sub(r"\1", text)
-    text = _UNDERSCORE_ITALIC_RE.sub(r"\1", text)
-    text = _INLINE_CODE_RE.sub(r"\1", text)
-    text = text.strip()
-
-    if not is_heading and not text.startswith("•"):
-        if text.endswith(":") or len(text) < 60:
-            is_heading = True
-
-    return text, is_heading
 
 
 def format_remaining(hours: float) -> str:
@@ -255,9 +220,6 @@ def format_remaining(hours: float) -> str:
 # ---------------------------------------------------------------------------
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
-
-MIN_SLIDES = 15
-MAX_SLIDES = 22
 
 SLIDES_SCHEMA_HINT = f"""Faqat quyidagi JSON formatida javob bering, boshqa hech qanday matn, izoh yoki markdown qo'shmang:
 {{
@@ -296,26 +258,6 @@ def _extract_json(raw_text: str) -> dict:
     if start != -1 and end != -1 and end > start:
         text = text[start : end + 1]
     return json.loads(text)
-
-
-def _ensure_min_slides(slides: list[dict], minimum: int = MIN_SLIDES) -> list[dict]:
-    """Agar AI kamroq slayd qaytarsa, mavjud slaydlarni bulletlar bo'yicha
-    ikkiga bo'lib, minimal songa yetkazishga harakat qilamiz."""
-    if len(slides) >= minimum:
-        return slides
-
-    expanded: list[dict] = []
-    for slide in slides:
-        bullets = [b for b in (slide.get("bullets") or []) if str(b).strip()]
-        title = slide.get("title") or ""
-        if len(bullets) <= 2:
-            expanded.append({"title": title, "bullets": bullets})
-            continue
-        mid = len(bullets) // 2
-        expanded.append({"title": title, "bullets": bullets[:mid]})
-        expanded.append({"title": title, "bullets": bullets[mid:]})
-
-    return expanded
 
 
 def _call_gemini(prompt: str) -> str:
@@ -364,7 +306,7 @@ Mavzu: {topic}
         slides = data.get("slides") or []
         if not slides:
             raise ValueError("slides bo'sh")
-        data["slides"] = _ensure_min_slides(slides)
+        data["slides"] = ensure_min_slides(slides)
         return data
     except (json.JSONDecodeError, ValueError, AttributeError) as exc:
         logger.warning("Slayd JSON parse xatosi, fallback ishlatiladi: %s", exc)
@@ -516,389 +458,8 @@ def build_document(service: str, topic: str, data: dict) -> Path:
                 continue
             document.add_paragraph(bullet_text, style="List Bullet")
 
-    path = Path(tempfile.gettempdir()) / f"{safe_filename(topic)}_{service}.docx"
+    path = Path(tempfile.gettempdir()) / f"{safe_filename(topic)}_{service}_{uuid.uuid4().hex[:8]}.docx"
     document.save(path)
-    return path
-
-
-# ---------------------------------------------------------------------------
-# PowerPoint taqdimot yaratish — strukturaviy JSON, professional dizayn.
-#
-# - Har bir TAQDIMOT bitta random temadan foydalanadi (fon + aksent rang).
-# - Har bir kontent slaydi 10 xil LAYOUT (uslub)dan birida chiziladi, shu
-#   bilan bir xil "burchakdagi doira" ko'rinishi takrorlanmaydi.
-# - Pillow mavjud bo'lsa, har bir taqdimot uchun bir nechta abstrakt
-#   dekorativ RASM generatsiya qilinadi va slaydlarga joylashtiriladi
-#   (haqiqiy rasm — sof shakllardan ko'ra chiroyliroq ko'rinadi).
-# ---------------------------------------------------------------------------
-
-PPT_THEMES = [
-    {"name": "dark_teal", "background": "18212F", "surface": "243247", "text": "F4F7FB", "accent": "35C2B5"},
-    {"name": "ocean_blue", "background": "F7F9FC", "surface": "E1EAF7", "text": "18212F", "accent": "2F6BFF"},
-    {"name": "royal_purple", "background": "2C1854", "surface": "432571", "text": "FFF8F0", "accent": "FFB86B"},
-    {"name": "warm_academic", "background": "F1EEE7", "surface": "E4DCCB", "text": "24313A", "accent": "A34F35"},
-    {"name": "forest", "background": "0F2318", "surface": "1C3B27", "text": "EAF4EC", "accent": "6FCF97"},
-    {"name": "sunset_rose", "background": "2B1B2E", "surface": "432A46", "text": "FBEFEF", "accent": "F2678B"},
-    {"name": "sand_coral", "background": "FBF3EA", "surface": "F0DFCB", "text": "3B2A22", "accent": "E0623F"},
-    {"name": "midnight_gold", "background": "12141F", "surface": "1F2333", "text": "F5F1E6", "accent": "E8B93A"},
-]
-
-SLIDE_W = 13.333
-SLIDE_H = 7.5
-
-
-def _ppt_rgb(hex_value: str) -> PptxRGBColor:
-    return PptxRGBColor.from_string(hex_value)
-
-
-def _set_slide_background(slide, color: str) -> None:
-    fill = slide.background.fill
-    fill.solid()
-    fill.fore_color.rgb = _ppt_rgb(color)
-
-
-def _add_text(slide, text: str, left: float, top: float, width: float, height: float, size: int, color: str, bold: bool = False, align=PP_ALIGN.LEFT):
-    box = slide.shapes.add_textbox(PptxInches(left), PptxInches(top), PptxInches(width), PptxInches(height))
-    frame = box.text_frame
-    frame.word_wrap = True
-    paragraph = frame.paragraphs[0]
-    paragraph.alignment = align
-    run = paragraph.add_run()
-    run.text = text
-    run.font.size = PptxPt(size)
-    run.font.bold = bold
-    run.font.color.rgb = _ppt_rgb(color)
-    return box
-
-
-def _add_shape(slide, shape_type, left: float, top: float, width: float, height: float, color: str):
-    shape = slide.shapes.add_shape(shape_type, PptxInches(left), PptxInches(top), PptxInches(width), PptxInches(height))
-    shape.fill.solid()
-    shape.fill.fore_color.rgb = _ppt_rgb(color)
-    shape.line.fill.background()
-    return shape
-
-
-def _add_accent_bar(slide, accent_hex: str, top: float = 1.5, left: float = 0.8) -> None:
-    _add_shape(slide, MSO_SHAPE.RECTANGLE, left, top, 1.6, 0.06, accent_hex)
-
-
-def _add_footer(slide, accent_hex: str, topic: str, page_no: int, total: int, left_x: float = 0.8) -> None:
-    _add_text(slide, topic[:55], left_x, 7.05, 8.0, 0.35, size=10, color=accent_hex)
-    _add_text(slide, f"{page_no}/{total}", 12.2, 7.05, 0.8, 0.35, size=10, color=accent_hex, align=PP_ALIGN.RIGHT)
-
-
-def _add_corner_visual(slide, theme: dict, accent_hex: str, corner: str = "br") -> None:
-    """Slayd burchagiga nozik dekorativ shakl (doira) qo'yadi — rasm o'rnini
-    bosuvchi, chuqurlik hissi beruvchi element. Har doim matn shakllaridan
-    OLDIN chaqirilishi kerak (z-order: birinchi qo'shilgan shakl orqada
-    qoladi)."""
-    size = random.uniform(4.0, 6.0)
-    offset = size * 0.6
-    positions = {
-        "br": (SLIDE_W - offset, SLIDE_H - offset),
-        "tl": (-offset, -offset),
-        "tr": (SLIDE_W - offset, -offset),
-        "bl": (-offset, SLIDE_H - offset),
-    }
-    x, y = positions.get(corner, positions["br"])
-    _add_shape(slide, MSO_SHAPE.OVAL, x, y, size, size, theme["surface"])
-
-
-def _add_bullet_row(slide, theme: dict, accent_hex: str, index: int, text: str, top: float, left: float = 0.8) -> None:
-    circle = _add_shape(slide, MSO_SHAPE.OVAL, left, top, 0.42, 0.42, accent_hex)
-    circle_frame = circle.text_frame
-    circle_frame.word_wrap = False
-    cp = circle_frame.paragraphs[0]
-    cp.alignment = PP_ALIGN.CENTER
-    crun = cp.add_run()
-    crun.text = str(index)
-    crun.font.size = PptxPt(14)
-    crun.font.bold = True
-    crun.font.color.rgb = _ppt_rgb(theme["background"])
-
-    _add_text(slide, text, left + 0.7, top - 0.05, 11.0 - left, 0.9, size=16, color=theme["text"])
-
-
-# --- Layout 1: raqamli ro'yxat ----------------------------------------------
-def _layout_numbered_list(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="br")
-    _add_text(slide, title_text, 0.8, 0.55, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.35)
-    row_height = min(1.05, 5.2 / max(len(bullets), 1))
-    for b_idx, bullet_text in enumerate(bullets):
-        _add_bullet_row(slide, theme, accent, b_idx + 1, bullet_text, top=1.75 + b_idx * row_height)
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 2: kartalar to'ri ------------------------------------------------
-def _layout_card_grid(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="tl")
-    _add_text(slide, title_text, 0.8, 0.5, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.3)
-
-    cards = bullets[:6]
-    cols = 2
-    card_w, card_h = 5.65, 2.15
-    gap_x, gap_y = 0.5, 0.35
-    start_x, start_y = 0.8, 1.7
-    for i, bullet_text in enumerate(cards):
-        col, row = i % cols, i // cols
-        x = start_x + col * (card_w + gap_x)
-        y = start_y + row * (card_h + gap_y)
-        _add_shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, x, y, card_w, card_h, theme["surface"])
-        _add_shape(slide, MSO_SHAPE.RECTANGLE, x, y, card_w, 0.08, accent)
-        _add_text(slide, bullet_text, x + 0.3, y + 0.3, card_w - 0.6, card_h - 0.5, size=14, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 3: yon panel ------------------------------------------------------
-def _layout_split_panel(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    panel_w = 4.3
-    _add_shape(slide, MSO_SHAPE.RECTANGLE, 0, 0, panel_w, SLIDE_H, accent)
-
-    _add_shape(slide, MSO_SHAPE.OVAL, panel_w - 1.6, SLIDE_H - 1.9, 2.6, 2.6, theme["background"])
-
-    _add_text(slide, title_text, 0.5, SLIDE_H / 2 - 1.1, panel_w - 0.8, 2.2, size=24, color=theme["background"], bold=True)
-
-    right_x = panel_w + 0.6
-    row_h = min(1.1, 5.4 / max(len(bullets), 1))
-    for i, bullet_text in enumerate(bullets):
-        _add_shape(slide, MSO_SHAPE.RECTANGLE, right_x, 1.15 + i * row_h + 0.12, 0.32, 0.06, accent)
-        _add_text(slide, bullet_text, right_x + 0.55, 0.85 + i * row_h, 12.0 - right_x, row_h, size=15, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total, left_x=right_x)
-    return slide
-
-
-# --- Layout 4: katta-urg'u (1-2 kalit fikr uchun) ----------------------------
-def _layout_big_focus(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="tr")
-    _add_text(slide, title_text, 0.8, 1.0, 11.8, 1.0, size=30, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=2.0)
-    for i, bullet_text in enumerate(bullets[:2]):
-        _add_text(slide, bullet_text, 0.8, 2.6 + i * 1.5, 11.8, 1.3, size=22, color=theme["text"])
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 5: gorizontal vaqt chizig'i (ketma-ket qadamlar uchun) ----------
-def _layout_timeline_row(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="tr")
-    _add_text(slide, title_text, 0.8, 0.55, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.35)
-
-    items = bullets[:5]
-    n = max(len(items), 1)
-    col_w = 11.0 / n
-    line_y = 3.1
-    _add_shape(slide, MSO_SHAPE.RECTANGLE, 0.95, line_y, 11.0, 0.05, accent)
-    for i, text in enumerate(items):
-        cx = 0.95 + col_w * i + col_w / 2
-        circle = _add_shape(slide, MSO_SHAPE.OVAL, cx - 0.28, line_y - 0.24, 0.56, 0.56, accent)
-        cf = circle.text_frame
-        cf.word_wrap = False
-        cp = cf.paragraphs[0]
-        cp.alignment = PP_ALIGN.CENTER
-        r = cp.add_run()
-        r.text = str(i + 1)
-        r.font.bold = True
-        r.font.size = PptxPt(16)
-        r.font.color.rgb = _ppt_rgb(theme["background"])
-        _add_text(slide, text, cx - col_w / 2 + 0.1, line_y + 0.55, col_w - 0.2, 2.2, size=13, color=theme["text"], align=PP_ALIGN.CENTER)
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 6: checklist (kvadrat belgilar) ---------------------------------
-def _layout_checklist(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="bl")
-    _add_text(slide, title_text, 0.8, 0.55, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.35)
-
-    row_height = min(1.0, 5.0 / max(len(bullets), 1))
-    for i, text in enumerate(bullets):
-        top = 1.75 + i * row_height
-        _add_shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, 0.8, top, 0.4, 0.4, accent)
-        _add_text(slide, text, 1.4, top - 0.05, 10.5, 0.9, size=16, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 7: ikki ustunli matn ---------------------------------------------
-def _layout_two_column(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="tl")
-    _add_text(slide, title_text, 0.8, 0.55, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.35)
-
-    mid = (len(bullets) + 1) // 2
-    left_items, right_items = bullets[:mid], bullets[mid:]
-    row_h = min(1.0, 5.0 / max(mid, 1))
-    for i, text in enumerate(left_items):
-        top = 1.8 + i * row_h
-        _add_shape(slide, MSO_SHAPE.RECTANGLE, 0.8, top + 0.1, 0.25, 0.25, accent)
-        _add_text(slide, text, 1.25, top, 5.2, row_h, size=14, color=theme["text"])
-    for i, text in enumerate(right_items):
-        top = 1.8 + i * row_h
-        _add_shape(slide, MSO_SHAPE.RECTANGLE, 6.9, top + 0.1, 0.25, 0.25, accent)
-        _add_text(slide, text, 7.35, top, 5.2, row_h, size=14, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 8: diagonal aksent -----------------------------------------------
-def _layout_diagonal(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_shape(slide, MSO_SHAPE.PARALLELOGRAM, -1.0, 0, 4.6, SLIDE_H, accent)
-    _add_shape(slide, MSO_SHAPE.OVAL, SLIDE_W - 4.3, SLIDE_H - 4.3, 3.6, 3.6, theme["surface"])
-
-    left_x = 4.0
-    _add_text(slide, title_text, left_x, 0.6, 8.5, 0.9, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.4, left=left_x)
-
-    row_h = min(1.0, 5.3 / max(len(bullets), 1))
-    for i, text in enumerate(bullets):
-        top = 1.8 + i * row_h
-        _add_text(slide, text, left_x, top, 8.3, row_h, size=15, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total, left_x=left_x)
-    return slide
-
-
-# --- Layout 9: harfli ikonka to'ri -------------------------------------------
-def _layout_icon_grid(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="br")
-    _add_text(slide, title_text, 0.8, 0.5, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.3)
-
-    items = bullets[:6]
-    cols = 3
-    card_w, card_h = 3.65, 2.1
-    gap_x, gap_y = 0.35, 0.3
-    start_x, start_y = 0.8, 1.7
-    letters = "ABCDEF"
-    for i, text in enumerate(items):
-        col, row = i % cols, i // cols
-        x = start_x + col * (card_w + gap_x)
-        y = start_y + row * (card_h + gap_y)
-        badge = _add_shape(slide, MSO_SHAPE.OVAL, x, y, 0.5, 0.5, accent)
-        bf = badge.text_frame
-        bf.word_wrap = False
-        bp = bf.paragraphs[0]
-        bp.alignment = PP_ALIGN.CENTER
-        br = bp.add_run()
-        br.text = letters[i % len(letters)]
-        br.font.bold = True
-        br.font.size = PptxPt(16)
-        br.font.color.rgb = _ppt_rgb(theme["background"])
-        _add_text(slide, text, x, y + 0.65, card_w, card_h - 0.6, size=13, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-# --- Layout 10: markazlashgan urg'u kartasi ----------------------------------
-def _layout_quote_highlight(presentation, blank_layout, theme, accent, title_text, bullets, topic, page_no, total):
-    slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(slide, theme["background"])
-    _add_corner_visual(slide, theme, accent, corner="tl")
-    _add_text(slide, title_text, 0.8, 0.55, 11.8, 0.8, size=26, color=accent, bold=True)
-    _add_accent_bar(slide, accent, top=1.35)
-
-    _add_shape(slide, MSO_SHAPE.ROUNDED_RECTANGLE, 1.4, 1.9, 10.5, 4.6, theme["surface"])
-    _add_shape(slide, MSO_SHAPE.RECTANGLE, 1.4, 1.9, 0.1, 4.6, accent)
-    row_h = min(0.95, 4.1 / max(len(bullets), 1))
-    for i, text in enumerate(bullets):
-        _add_text(slide, text, 1.9, 2.2 + i * row_h, 9.6, row_h, size=16, color=theme["text"])
-
-    _add_footer(slide, accent, topic, page_no, total)
-    return slide
-
-
-_ROTATING_LAYOUTS = [
-    _layout_numbered_list,
-    _layout_split_panel,
-    _layout_card_grid,
-    _layout_timeline_row,
-    _layout_checklist,
-    _layout_two_column,
-    _layout_diagonal,
-    _layout_icon_grid,
-    _layout_quote_highlight,
-]
-
-
-def build_presentation(topic: str, data: dict) -> Path:
-    theme = random.choice(PPT_THEMES)
-    accent = theme["accent"]
-
-    presentation = Presentation()
-    presentation.slide_width = PptxInches(SLIDE_W)
-    presentation.slide_height = PptxInches(SLIDE_H)
-
-    blank_layout = presentation.slide_layouts[6]
-
-    title_text = data.get("title") or topic
-    slides_data = data.get("slides") or [{"title": topic, "bullets": [topic]}]
-    slides_data = _ensure_min_slides(slides_data)
-    slides_data = slides_data[:MAX_SLIDES]
-    total_slides = len(slides_data) + 2  # + muqova + yopilish
-
-    # --- Muqova slaydi ---
-    title_slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(title_slide, theme["background"])
-    _add_shape(title_slide, MSO_SHAPE.OVAL, SLIDE_W - 3.5, -1.5, 5.0, 5.0, theme["surface"])
-    _add_accent_bar(title_slide, accent, top=3.3)
-    _add_text(title_slide, title_text, 0.8, 2.6, 7.4, 1.6, size=34, color=theme["text"], bold=True)
-    _add_text(title_slide, f"Mavzu: {topic}", 0.8, 3.65, 7.4, 0.6, size=16, color=accent)
-    _add_text(title_slide, "Sun'iy intellekt yordamida tayyorlandi", 0.8, 6.6, 9.3, 0.5, size=12, color=accent)
-
-    # --- Kontent slaydlari (bulletlar soniga qarab turli layout) ---
-    for idx, slide_info in enumerate(slides_data):
-        slide_title, _ = clean_markdown(str(slide_info.get("title") or f"{idx + 1}-qism"))
-        bullets = [clean_markdown(str(b))[0] for b in (slide_info.get("bullets") or []) if str(b).strip()]
-        bullets = bullets[:5] or [slide_title]
-
-        if len(bullets) <= 2:
-            layout_fn = _layout_big_focus
-        else:
-            layout_fn = _ROTATING_LAYOUTS[idx % len(_ROTATING_LAYOUTS)]
-
-        layout_fn(presentation, blank_layout, theme, accent, slide_title, bullets, topic, idx + 2, total_slides)
-
-    # --- Yopilish slaydi ---
-    closing_slide = presentation.slides.add_slide(blank_layout)
-    _set_slide_background(closing_slide, theme["background"])
-    _add_corner_visual(closing_slide, theme, accent, corner="br")
-    _add_accent_bar(closing_slide, accent, top=3.3)
-    _add_text(closing_slide, "Diqqatingiz uchun rahmat!", 0.8, 2.6, 11.8, 1.2, size=32, color=theme["text"], bold=True, align=PP_ALIGN.LEFT)
-    _add_footer(closing_slide, accent, topic, total_slides, total_slides)
-
-    path = Path(tempfile.gettempdir()) / f"{safe_filename(topic)}_slayd.pptx"
-    presentation.save(path)
     return path
 
 
@@ -1092,9 +653,10 @@ async def channel_add_handler(message: Message, state: FSMContext, bot: Bot) -> 
 
 
 @router.message(Command("start"))
-async def start_handler(message: Message, bot: Bot) -> None:
+async def start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.from_user:
         return
+    await state.clear()
     await add_user(message.from_user.id)
     if not await require_subscription(message, bot):
         return
@@ -1137,6 +699,7 @@ async def service_handler(message: Message, state: FSMContext, bot: Bot) -> None
     if user_id != ADMIN_ID:
         remaining = await get_remaining_cooldown(user_id, service)
         if remaining is not None:
+            await state.clear()
             await message.answer(
                 f"Bu xizmatdan qayta foydalanish uchun {format_remaining(remaining)}dan keyin urinib ko'ring."
             )
@@ -1176,24 +739,35 @@ async def topic_handler(message: Message, state: FSMContext) -> None:
 
     path: Path | None = None
     try:
+        design_note = ""
         if service == "slayd":
             slides_data = await asyncio.to_thread(generate_slides_data, topic)
-            path = await asyncio.to_thread(build_presentation, topic, slides_data)
+            path, design_summary = await asyncio.to_thread(build_presentation, topic, slides_data)
+            download_name = f"{safe_filename(topic)}_slayd.pptx"
+            design_note = f"\n🎨 Dizayn: {design_summary}"
         else:
             doc_data = await asyncio.to_thread(generate_document_data, service, topic)
             path = await asyncio.to_thread(build_document, service, topic, doc_data)
+            download_name = f"{safe_filename(topic)}_{service}.docx"
 
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
         await message.answer_document(
-            FSInputFile(path),
-            caption=f"✨ {SERVICE_NAMES.get(service)} tayyor bo'ldi!",
+            FSInputFile(path, filename=download_name),
+            caption=f"✨ {SERVICE_NAMES.get(service)} tayyor bo'ldi!{design_note}",
         )
 
     except Exception as e:
         logger.exception("Generation failed: %s", e)
         if user_id != ADMIN_ID:
             await release_limit(user_id, service)
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         await message.answer(
             "Kechirasiz, materialni yaratishda xatolik yuz berdi. "
             "Urinishingiz hisoblanmadi — qaytadan urinib ko'rishingiz mumkin."
@@ -1241,6 +815,27 @@ async def ad_handler(message: Message, state: FSMContext, bot: Bot) -> None:
     )
 
 
+async def _start_health_server() -> web.AppRunner | None:
+    """Render Web Service (free plan) PORT talab qiladi — agar PORT berilgan
+    bo'lsa, oddiy HTTP health-check serverini ishga tushiramiz."""
+    port_raw = os.getenv("PORT", "").strip()
+    if not port_raw:
+        return None
+
+    async def _health(_request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
+    app = web.Application()
+    app.router.add_get("/", _health)
+    app.router.add_get("/health", _health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(port_raw))
+    await site.start()
+    logger.info("Health-check server listening on 0.0.0.0:%s", port_raw)
+    return runner
+
+
 async def main() -> None:
     if not BOT_TOKEN or not GEMINI_API_KEY or not ADMIN_ID:
         raise RuntimeError("BOT_TOKEN, GEMINI_API_KEY va ADMIN_ID .env faylida sozlanishi kerak")
@@ -1248,16 +843,13 @@ async def main() -> None:
     await init_db()
     await migrate_env_channels_if_needed()
 
-    # Slayd yaratish (Gemini so'rovi + rasm generatsiyasi + pptx qurish) va
-    # hujjat yaratish (Gemini so'rovi + docx qurish) ikkalasi ham
-    # asyncio.to_thread orqali umumiy thread pool'da ishlaydi. Standart
-    # pool juda kichik bo'lishi mumkin (ayniqsa kam yadroli serverda),
-    # shuning uchun uni kengaytiramiz — aks holda bir nechta foydalanuvchi
-    # bir vaqtda slayd so'rasa, boshqalarning hujjat so'rovlari navbatda
-    # uzoq kutib qoladi (yoki "jonatilmayapti" kabi ko'rinadi).
+    # Slayd yaratish (Gemini so'rovi + pptx qurish) va hujjat yaratish
+    # (Gemini so'rovi + docx qurish) ikkalasi ham asyncio.to_thread orqali
+    # umumiy thread pool'da ishlaydi.
     executor = ThreadPoolExecutor(max_workers=16)
     asyncio.get_running_loop().set_default_executor(executor)
 
+    health_runner = await _start_health_server()
     session = AiohttpSession(timeout=60)
     bot = Bot(BOT_TOKEN, session=session)
 
@@ -1267,7 +859,11 @@ async def main() -> None:
     try:
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     finally:
+        if health_runner is not None:
+            await health_runner.cleanup()
         await bot.session.close()
+        await close_db()
+        executor.shutdown(wait=False)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,5 @@
 .env
 bot_limits.db
+bot_limits.db-shm
+bot_limits.db-wal
 __pycache__

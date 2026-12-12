@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import asyncpg
 from dotenv import load_dotenv
 
 load_dotenv()  # .env faylini shu yerning o'zida ham yuklaymiz — import tartibiga bog'liq bo'lmasin
 
+_pool: asyncpg.Pool | None = None
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def _get_connection() -> asyncpg.Connection:
+def _get_db_connect_kwargs() -> tuple[str, dict]:
     database_url = os.getenv("DATABASE_URL")  # HAR SAFAR yangidan o'qiladi, module yuklanganda emas
     if not database_url:
         raise ValueError("DATABASE_URL muhit o'zgaruvchisi topilmadi!")
@@ -21,12 +24,45 @@ async def _get_connection() -> asyncpg.Connection:
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
 
-    return await asyncpg.connect(url, ssl="require")
+    kwargs: dict = {}
+    if "sslmode=disable" not in url:
+        kwargs["ssl"] = "require"
+    return url, kwargs
+
+
+async def _get_connection() -> asyncpg.Connection:
+    url, kwargs = _get_db_connect_kwargs()
+    return await asyncpg.connect(url, **kwargs)
+
+
+@asynccontextmanager
+async def _acquire_conn():
+    if _pool is not None:
+        async with _pool.acquire() as conn:
+            yield conn
+        return
+
+    conn = await _get_connection()
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+async def close_db() -> None:
+    global _pool
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
 
 
 async def init_db() -> None:
-    conn = await _get_connection()
-    try:
+    global _pool
+    if _pool is None:
+        url, kwargs = _get_db_connect_kwargs()
+        _pool = await asyncpg.create_pool(url, min_size=1, max_size=10, **kwargs)
+
+    async with _acquire_conn() as conn:
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -57,13 +93,10 @@ async def init_db() -> None:
             );
             """
         )
-    finally:
-        await conn.close()
 
 
 async def add_user(user_id: int) -> None:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         await conn.execute(
             """
             INSERT INTO users (user_id, joined_at)
@@ -73,13 +106,10 @@ async def add_user(user_id: int) -> None:
             user_id,
             _now(),
         )
-    finally:
-        await conn.close()
 
 
 async def get_all_users() -> list[int]:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         rows = await conn.fetch(
             """
             SELECT user_id
@@ -87,18 +117,13 @@ async def get_all_users() -> list[int]:
             ORDER BY user_id
             """
         )
-    finally:
-        await conn.close()
 
     return [int(row["user_id"]) for row in rows]
 
 
 async def get_user_count() -> int:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         count = await conn.fetchval("SELECT COUNT(*) FROM users")
-    finally:
-        await conn.close()
 
     return int(count) if count is not None else 0
 
@@ -107,8 +132,7 @@ async def get_remaining_cooldown(user_id: int, service_type: str) -> float | Non
     now = _now()
     cooldown = timedelta(hours=24)
 
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         last_used = await conn.fetchval(
             """
             SELECT last_used
@@ -119,8 +143,6 @@ async def get_remaining_cooldown(user_id: int, service_type: str) -> float | Non
             user_id,
             service_type,
         )
-    finally:
-        await conn.close()
 
     if not last_used:
         return None
@@ -143,11 +165,10 @@ async def check_and_update_limit(
 
     await add_user(user_id)
 
-    conn = await _get_connection()
     can_proceed = True
     remaining_time = 0.0
 
-    try:
+    async with _acquire_conn() as conn:
         async with conn.transaction():
             last_used = await conn.fetchval(
                 """
@@ -180,15 +201,12 @@ async def check_and_update_limit(
                     service_type,
                     now,
                 )
-    finally:
-        await conn.close()
 
     return can_proceed, remaining_time
 
 
 async def release_limit(user_id: int, service_type: str) -> None:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         await conn.execute(
             """
             DELETE FROM user_limits
@@ -198,13 +216,10 @@ async def release_limit(user_id: int, service_type: str) -> None:
             user_id,
             service_type,
         )
-    finally:
-        await conn.close()
 
 
 async def add_channel(channel_ref: str, title: str, url: str) -> None:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         await conn.execute(
             """
             INSERT INTO channels (channel_ref, title, url, added_at)
@@ -217,31 +232,23 @@ async def add_channel(channel_ref: str, title: str, url: str) -> None:
             url,
             _now(),
         )
-    finally:
-        await conn.close()
 
 
 async def remove_channel(channel_ref: str) -> bool:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         result = await conn.execute(
             "DELETE FROM channels WHERE channel_ref = $1",
             channel_ref,
         )
         rows_affected = int(result.split(" ")[1])
         return rows_affected > 0
-    finally:
-        await conn.close()
 
 
 async def get_channels() -> list[tuple[str, str, str]]:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         rows = await conn.fetch(
             "SELECT channel_ref, title, url FROM channels ORDER BY added_at"
         )
-    finally:
-        await conn.close()
 
     return [(row["channel_ref"], row["title"], row["url"]) for row in rows]
 
@@ -250,13 +257,10 @@ _DEFAULT_SUBSCRIPTION_MODE = "strict"
 
 
 async def get_subscription_mode() -> str:
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         val = await conn.fetchval(
             "SELECT value FROM settings WHERE key = 'subscription_mode'"
         )
-    finally:
-        await conn.close()
 
     if val and val in {"strict", "soft"}:
         return val
@@ -267,8 +271,7 @@ async def set_subscription_mode(mode: str) -> None:
     if mode not in {"strict", "soft"}:
         raise ValueError("mode faqat 'strict' yoki 'soft' bo'lishi mumkin")
 
-    conn = await _get_connection()
-    try:
+    async with _acquire_conn() as conn:
         await conn.execute(
             """
             INSERT INTO settings (key, value)
@@ -277,5 +280,3 @@ async def set_subscription_mode(mode: str) -> None:
             """,
             mode,
         )
-    finally:
-        await conn.close()
