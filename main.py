@@ -112,6 +112,26 @@ MAX_UNZIP_TOTAL_BYTES = 60 * 1024 * 1024    # 60 MB (zip-bomb himoyasi)
 router = Router()
 
 
+@router.message.outer_middleware()
+async def subscription_middleware(handler, event: Message, data: dict):
+    """Har bir xabar va buyruqda (eski va yangi foydalanuvchilar uchun)
+    majburiy kanallarga obunani tekshiradi."""
+    user = event.from_user
+    bot: Bot | None = data.get("bot")
+    if user and bot:
+        state: FSMContext | None = data.get("state")
+        current_state = await state.get_state() if state else None
+        is_admin_action = user.id == ADMIN_ID and (
+            (event.text and event.text.startswith("/admin"))
+            or current_state in {WorkState.waiting_for_channel_add.state, WorkState.waiting_for_ad.state}
+        )
+        if not is_admin_action:
+            await add_user(user.id)
+            if not await require_subscription(event, bot):
+                return None
+    return await handler(event, data)
+
+
 def parse_env_channels() -> list[tuple[str, str]]:
     """Legacy .env-based channel list, used only once to migrate into the DB."""
     channels = []
@@ -1231,6 +1251,11 @@ async def ad_handler(message: Message, state: FSMContext, bot: Bot) -> None:
         f"✅ Reklama {sent} ta foydalanuvchiga muvaffaqiyatli yuborildi."
         + (f"\n⚠️ {failed} ta foydalanuvchiga yetkazilmadi (bot bloklangan bo'lishi mumkin)." if failed else "")
     )
+
+
+@router.message()
+async def fallback_message_handler(message: Message) -> None:
+    await message.answer("Kerakli xizmatni pastdagi menyudan tanlang:", reply_markup=main_keyboard())
 
 
 async def _start_health_server() -> web.AppRunner | None:
