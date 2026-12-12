@@ -304,9 +304,10 @@ def _call_gemini(prompt: str) -> str:
 
     candidate_models = [
         "gemini-flash-latest",
+        "gemini-3.8-flash",
         "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
         "gemini-pro-latest",
-        "gemini-3.1-pro-preview",
     ]
 
     last_exception: Exception | None = None
@@ -883,10 +884,14 @@ async def topic_handler(message: Message, state: FSMContext) -> None:
             await status_msg.delete()
         except Exception:
             pass
-        await message.answer(
+        err_msg = (
             "Kechirasiz, materialni yaratishda xatolik yuz berdi. "
             "Urinishingiz hisoblanmadi — qaytadan urinib ko'rishingiz mumkin."
         )
+        if user_id == ADMIN_ID:
+            detail = html.escape(f"{type(e).__name__}: {str(e)[:300]}")
+            err_msg += f"\n\n🛠 <b>Admin uchun xato:</b>\n<code>{detail}</code>"
+        await message.answer(err_msg, parse_mode="HTML")
     finally:
         if path is not None:
             path.unlink(missing_ok=True)
