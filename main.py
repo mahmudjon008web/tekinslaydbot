@@ -53,6 +53,7 @@ from database import (
     close_db,
     get_all_users,
     get_channels,
+    get_channels_version,
     get_remaining_cooldown,
     get_subscription_mode,
     get_user_count,
@@ -110,6 +111,7 @@ MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_UNZIP_TOTAL_BYTES = 60 * 1024 * 1024    # 60 MB (zip-bomb himoyasi)
 
 router = Router()
+_soft_confirmed_version: dict[int, int] = {}
 
 
 @router.message.outer_middleware()
@@ -117,7 +119,7 @@ async def subscription_middleware(handler, event: Message, data: dict):
     """Har bir xabar va buyruqda (eski va yangi foydalanuvchilar uchun)
     majburiy kanallarga obunani tekshiradi."""
     user = event.from_user
-    bot: Bot | None = data.get("bot")
+    bot: Bot | None = data.get("bot") or event.bot
     if user and bot:
         state: FSMContext | None = data.get("state")
         current_state = await state.get_state() if state else None
@@ -214,24 +216,29 @@ def subscription_keyboard(channels: list[tuple[str, str, str]]) -> InlineKeyboar
 
 async def get_missing_channels(bot: Bot, user_id: int) -> list[tuple[str, str, str]]:
     """Foydalanuvchi hali obuna bo'lmagan majburiy kanallar ro'yxatini
-    qaytaradi (masalan, 3 tadan 2 tasiga obuna bo'lgan bo'lsa, faqat
-    qolgan 1 tasini qaytaradi — barcha 3 tasini emas)."""
+    qaytaradi. Yumshoq rejimda esa yangi kanal qo'shilganda foydalanuvchi
+    tasdiqlaguncha kanallar ro'yxatini ko'rsatadi."""
     channels = await get_channels()
     if not channels:
         return []
 
-    # "soft" rejimda haqiqiy tekshiruv qilinmaydi — shuning uchun bot
-    # kanallarda admin bo'lishi shart emas.
     if await get_subscription_mode() == "soft":
+        ver = await get_channels_version()
+        if _soft_confirmed_version.get(user_id, 0) < ver:
+            return channels
         return []
 
     missing: list[tuple[str, str, str]] = []
     for channel_ref, title, url in channels:
         try:
             member = await bot.get_chat_member(channel_ref, user_id)
-            if member.status in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}:
+            is_restricted_out = (
+                member.status == ChatMemberStatus.RESTRICTED
+                and not getattr(member, "is_member", True)
+            )
+            if member.status in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED} or is_restricted_out:
                 missing.append((channel_ref, title, url))
-        except (TelegramBadRequest, TelegramNetworkError) as exc:
+        except Exception as exc:
             logger.warning("Subscription check failed for %s: %s", channel_ref, exc)
             missing.append((channel_ref, title, url))
     return missing
@@ -716,13 +723,12 @@ async def channel_add_handler(message: Message, state: FSMContext, bot: Bot) -> 
     if mode == "strict":
         await message.answer(
             f"✅ Kanal qo'shildi: {title}\n"
-            "Endi yangi foydalanuvchilar botdan foydalanishdan oldin shu kanalga obuna bo'lishlari talab qilinadi."
+            "Endi barcha (yangi va eski) foydalanuvchilar botdan foydalanishdan oldin shu kanalga obuna bo'lishlari talab qilinadi."
         )
     else:
         await message.answer(
             f"✅ Kanal qo'shildi: {title}\n"
-            "Yumshoq rejimda bo'lgani uchun foydalanuvchilarga faqat obuna bo'lish tugmasi ko'rsatiladi, "
-            "lekin bosish majburlanmaydi."
+            "Yumshoq rejimda barcha foydalanuvchilarga buyruq yuborishi bilanoq kanalga obuna bo'lish tugmasi ko'rsatiladi."
         )
 
 
@@ -739,7 +745,13 @@ async def start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
 
 @router.callback_query(F.data == "check_subscription")
 async def subscription_callback(callback: CallbackQuery, bot: Bot) -> None:
-    missing = await get_missing_channels(bot, callback.from_user.id)
+    user_id = callback.from_user.id
+    if await get_subscription_mode() == "soft":
+        _soft_confirmed_version[user_id] = await get_channels_version()
+        missing = []
+    else:
+        missing = await get_missing_channels(bot, user_id)
+
     if not missing:
         await callback.answer("Obuna tasdiqlandi!")
         if callback.message:

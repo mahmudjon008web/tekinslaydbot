@@ -267,6 +267,25 @@ async def add_channel(channel_ref: str, title: str, url: str) -> None:
             url,
             _now(),
         )
+        await conn.execute(
+            """
+            INSERT INTO settings (key, value)
+            VALUES ('channels_version', '1')
+            ON CONFLICT (key) DO UPDATE
+            SET value = (COALESCE(NULLIF(settings.value, ''), '0')::INT + 1)::TEXT
+            """
+        )
+
+
+async def get_channels_version() -> int:
+    async with _acquire_conn() as conn:
+        val = await conn.fetchval(
+            "SELECT value FROM settings WHERE key = 'channels_version'"
+        )
+    try:
+        return int(val) if val is not None else 1
+    except (TypeError, ValueError):
+        return 1
 
 
 async def remove_channel(channel_ref: str) -> bool:
