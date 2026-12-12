@@ -87,6 +87,8 @@ SERVICE_NAMES = {
     "referat": "Referat",
     "tezis": "Tezis",
     "maqola": "Maqola",
+    "zip": "Fayllarni ZIP qilish",
+    "unzip": "ZIP faylni ochish",
 }
 
 BUTTON_TO_SERVICE = {
@@ -734,6 +736,68 @@ async def subscription_callback(callback: CallbackQuery, bot: Bot) -> None:
                 pass
 
 
+@router.message(F.text == CANCEL_BTN)
+async def cancel_action_handler(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("❌ Amal bekor qilindi. Kerakli xizmatni tanlang:", reply_markup=main_keyboard())
+
+
+@router.message(F.text == ZIP_CREATE_BTN)
+async def zip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    if not await require_subscription(message, bot):
+        return
+
+    user_id = message.from_user.id
+    if user_id != ADMIN_ID:
+        remaining = await get_remaining_cooldown(user_id, "zip")
+        if remaining is not None:
+            await state.clear()
+            await message.answer(
+                f"⏳ Bu xizmatdan qayta foydalanish uchun {format_remaining(remaining)}dan keyin urinib ko'ring."
+            )
+            return
+
+    await state.clear()
+    await state.set_state(WorkState.waiting_for_zip_files)
+    await state.update_data(zip_files=[])
+    await message.answer(
+        f"🗜 <b>Fayllarni ZIP qilish</b>\n\n"
+        f"Istalgan turdagi fayllarni yuboring (hujjat, rasm, video, audio, ovozli xabar — ko'pi bilan {MAX_ZIP_FILES} ta).\n"
+        f"Barchasini yuborib bo'lgach, <b>«{ZIP_DONE_BTN}»</b> tugmasini bosing.",
+        parse_mode="HTML",
+        reply_markup=zip_action_keyboard(),
+    )
+
+
+@router.message(F.text == ZIP_OPEN_BTN)
+async def unzip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user:
+        return
+    if not await require_subscription(message, bot):
+        return
+
+    user_id = message.from_user.id
+    if user_id != ADMIN_ID:
+        remaining = await get_remaining_cooldown(user_id, "unzip")
+        if remaining is not None:
+            await state.clear()
+            await message.answer(
+                f"⏳ Bu xizmatdan qayta foydalanish uchun {format_remaining(remaining)}dan keyin urinib ko'ring."
+            )
+            return
+
+    await state.clear()
+    await state.set_state(WorkState.waiting_for_unzip_file)
+    await message.answer(
+        "📂 <b>ZIP faylni ochish</b>\n\n"
+        "Ochmoqchi bo'lgan <code>.zip</code> faylingizni yuboring (maksimal 20 MB):",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard(),
+    )
+
+
 @router.message(F.text.in_(BUTTON_TO_SERVICE.keys()))
 async def service_handler(message: Message, state: FSMContext, bot: Bot) -> None:
     if not message.from_user or not message.text:
@@ -915,6 +979,9 @@ def _extract_zip_safely(zip_path: Path, extract_dir: Path) -> list[tuple[Path, s
             raise ValueError(f"Arxivda juda ko'p fayl bor (maksimal {MAX_UNZIP_FILES} ta).")
 
         for info in infos:
+            if info.flag_bits & 0x1:
+                raise ValueError("Bu ZIP arxiv parol bilan himoyalangan — parolsiz arxiv yuboring.")
+
             total_size += info.file_size
             if total_size > MAX_UNZIP_TOTAL_BYTES:
                 raise ValueError("Arxiv ochilgandagi umumiy hajm 60 MB dan oshib ketdi.")
@@ -936,36 +1003,28 @@ def _extract_zip_safely(zip_path: Path, extract_dir: Path) -> list[tuple[Path, s
     return extracted
 
 
-@router.message(F.text == CANCEL_BTN)
-async def cancel_action_handler(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer("❌ Amal bekor qilindi. Kerakli xizmatni tanlang:", reply_markup=main_keyboard())
-
-
-@router.message(F.text == ZIP_CREATE_BTN)
-async def zip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not message.from_user:
-        return
-    if not await require_subscription(message, bot):
-        return
-    await state.clear()
-    await state.set_state(WorkState.waiting_for_zip_files)
-    await state.update_data(zip_files=[])
-    await message.answer(
-        f"🗜 <b>Fayllarni ZIP qilish</b>\n\n"
-        f"Istalgan turdagi fayllarni yuboring (hujjat, rasm, video, audio, ovozli xabar — ko'pi bilan {MAX_ZIP_FILES} ta).\n"
-        f"Barchasini yuborib bo'lgach, <b>«{ZIP_DONE_BTN}»</b> tugmasini bosing.",
-        parse_mode="HTML",
-        reply_markup=zip_action_keyboard(),
-    )
-
-
 @router.message(WorkState.waiting_for_zip_files, F.text == ZIP_DONE_BTN)
 async def zip_finish_handler(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.from_user:
+        return
+
     data = await state.get_data()
     items: list[dict] = data.get("zip_files") or []
     if not items:
         await message.answer("⚠️ Hali birorta ham fayl yubormadingiz. Avval fayl yuboring yoki bekor qiling.")
+        return
+
+    user_id = message.from_user.id
+    if user_id == ADMIN_ID:
+        allowed, remaining = True, 0.0
+    else:
+        allowed, remaining = await check_and_update_limit(user_id, "zip")
+    if not allowed:
+        await state.clear()
+        await message.answer(
+            f"⏳ Bu xizmatdan qayta foydalanish uchun {format_remaining(remaining)}dan keyin urinib ko'ring.",
+            reply_markup=main_keyboard(),
+        )
         return
 
     await state.clear()
@@ -997,12 +1056,14 @@ async def zip_finish_handler(message: Message, state: FSMContext, bot: Bot) -> N
         )
     except Exception as exc:
         logger.exception("ZIP creation failed: %s", exc)
+        if user_id != ADMIN_ID:
+            await release_limit(user_id, "zip")
         try:
             await status_msg.delete()
         except Exception:
             pass
         await message.answer(
-            "❌ ZIP arxiv yaratishda xatolik yuz berdi. Qaytadan urinib ko'ring.",
+            "❌ ZIP arxiv yaratishda xatolik yuz berdi. Urinishingiz hisoblanmadi — qaytadan urinib ko'ring.",
             reply_markup=main_keyboard(),
         )
     finally:
@@ -1039,27 +1100,11 @@ async def zip_collect_file_handler(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(F.text == ZIP_OPEN_BTN)
-async def unzip_start_handler(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not message.from_user:
-        return
-    if not await require_subscription(message, bot):
-        return
-    await state.clear()
-    await state.set_state(WorkState.waiting_for_unzip_file)
-    await message.answer(
-        "📂 <b>ZIP faylni ochish</b>\n\n"
-        "Ochmoqchi bo'lgan <code>.zip</code> faylingizni yuboring (maksimal 20 MB):",
-        parse_mode="HTML",
-        reply_markup=cancel_keyboard(),
-    )
-
-
 @router.message(WorkState.waiting_for_unzip_file, F.document)
 async def unzip_process_handler(message: Message, state: FSMContext, bot: Bot) -> None:
-    doc = message.document
-    if not doc:
+    if not message.from_user or not message.document:
         return
+    doc = message.document
 
     file_name = doc.file_name or ""
     if not file_name.lower().endswith(".zip") and doc.mime_type != "application/zip":
@@ -1068,6 +1113,19 @@ async def unzip_process_handler(message: Message, state: FSMContext, bot: Bot) -
 
     if (doc.file_size or 0) > MAX_TELEGRAM_FILE_BYTES:
         await message.answer("⚠️ Fayl hajmi 20 MB dan oshmasligi kerak.")
+        return
+
+    user_id = message.from_user.id
+    if user_id == ADMIN_ID:
+        allowed, remaining = True, 0.0
+    else:
+        allowed, remaining = await check_and_update_limit(user_id, "unzip")
+    if not allowed:
+        await state.clear()
+        await message.answer(
+            f"⏳ Bu xizmatdan qayta foydalanish uchun {format_remaining(remaining)}dan keyin urinib ko'ring.",
+            reply_markup=main_keyboard(),
+        )
         return
 
     await state.clear()
@@ -1090,15 +1148,27 @@ async def unzip_process_handler(message: Message, state: FSMContext, bot: Bot) -
         except Exception:
             pass
 
+        sent_count = 0
         for out_path, out_name in extracted_files:
-            await message.answer_document(FSInputFile(out_path, filename=out_name))
-            await asyncio.sleep(0.1)
+            if out_path.stat().st_size > 50 * 1024 * 1024:
+                await message.answer(f"⚠️ <code>{html.escape(out_name)}</code> 50 MB dan katta bo'lgani uchun yuborilmadi.", parse_mode="HTML")
+                continue
+            try:
+                await message.answer_document(FSInputFile(out_path, filename=out_name))
+                sent_count += 1
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after)
+                await message.answer_document(FSInputFile(out_path, filename=out_name))
+                sent_count += 1
+            await asyncio.sleep(0.15)
 
         await message.answer(
-            f"✅ Arxiv muvaffaqiyatli ochildi! Jami {len(extracted_files)} ta fayl yuborildi.",
+            f"✅ Arxiv muvaffaqiyatli ochildi! Jami {sent_count} ta fayl yuborildi.",
             reply_markup=main_keyboard(),
         )
     except ValueError as exc:
+        if user_id != ADMIN_ID:
+            await release_limit(user_id, "unzip")
         try:
             await status_msg.delete()
         except Exception:
@@ -1106,12 +1176,14 @@ async def unzip_process_handler(message: Message, state: FSMContext, bot: Bot) -
         await message.answer(f"⚠️ {exc}", reply_markup=main_keyboard())
     except Exception as exc:
         logger.exception("Unzip failed: %s", exc)
+        if user_id != ADMIN_ID:
+            await release_limit(user_id, "unzip")
         try:
             await status_msg.delete()
         except Exception:
             pass
         await message.answer(
-            "❌ ZIP faylni ochishda xatolik yuz berdi. Arxiv buzilgan bo'lishi mumkin.",
+            "❌ ZIP faylni ochishda xatolik yuz berdi. Urinishingiz hisoblanmadi — qaytadan urinib ko'ring.",
             reply_markup=main_keyboard(),
         )
     finally:
