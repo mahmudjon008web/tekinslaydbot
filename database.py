@@ -62,7 +62,14 @@ async def init_db() -> None:
     global _pool
     if _pool is None:
         url, kwargs = _get_db_connect_kwargs()
-        _pool = await asyncpg.create_pool(url, min_size=1, max_size=10, **kwargs)
+        _pool = await asyncpg.create_pool(
+            url,
+            min_size=1,
+            max_size=10,
+            max_inactive_connection_lifetime=60,
+            command_timeout=30,
+            **kwargs,
+        )
 
     async with _acquire_conn() as conn:
         await conn.execute(

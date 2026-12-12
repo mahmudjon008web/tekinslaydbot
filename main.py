@@ -1258,8 +1258,11 @@ async def main() -> None:
     if not BOT_TOKEN or not GEMINI_API_KEY or not ADMIN_ID:
         raise RuntimeError("BOT_TOKEN, GEMINI_API_KEY va ADMIN_ID .env faylida sozlanishi kerak")
 
+    health_runner = await _start_health_server()
+
     await init_db()
     await migrate_env_channels_if_needed()
+    logger.info("Database va kanallar tayyor.")
 
     # Slayd yaratish (Gemini so'rovi + pptx qurish) va hujjat yaratish
     # (Gemini so'rovi + docx qurish) ikkalasi ham asyncio.to_thread orqali
@@ -1267,7 +1270,6 @@ async def main() -> None:
     executor = ThreadPoolExecutor(max_workers=16)
     asyncio.get_running_loop().set_default_executor(executor)
 
-    health_runner = await _start_health_server()
     session = AiohttpSession(timeout=60)
     bot = Bot(BOT_TOKEN, session=session)
 
@@ -1275,6 +1277,7 @@ async def main() -> None:
     dispatcher.include_router(router)
 
     try:
+        logger.info("Bot polling boshlanmoqda...")
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
     finally:
         if health_runner is not None:
