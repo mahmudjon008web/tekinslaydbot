@@ -24,7 +24,9 @@ def _get_db_connect_kwargs() -> tuple[str, dict]:
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
 
-    kwargs: dict = {}
+    # Supabase Transaction Pooler (PgBouncer, 6543-port) bilan xato bermasligi
+    # uchun prepared statement keshini o'chiramiz.
+    kwargs: dict = {"statement_cache_size": 0}
     if "sslmode=disable" not in url:
         kwargs["ssl"] = "require"
     return url, kwargs
